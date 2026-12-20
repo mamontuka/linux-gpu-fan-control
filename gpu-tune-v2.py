@@ -17,7 +17,7 @@ from pynvml import (
 CORE_OFFSET_MHZ = 200
 MEM_OFFSET_NVML = 4000
 
-# === КРИВАЯ ВЕНТИЛЯТОРОВ: (Температура °C, Обороты %) ===
+# === КРИВАЯ ВЕНТИЛЯТОРОВ GPU: (Температура °C, Обороты %) ===
 GPU_FAN_CURVE = [
     (25, 50),
     (35, 70),
@@ -66,25 +66,31 @@ def calc_curve(temp, curve):
 
 
 def set_case_fan(pwm_val):
+    """Безопасная установка скорости корпусного вентилятора"""
     try:
+        if not os.path.exists(CASE_FAN_ENABLE) or not os.path.exists(CASE_FAN_PWM):
+            print(f"[WARN] Case fan sysfs paths missing: {CASE_FAN_PWM}")
+            return False
         with open(CASE_FAN_ENABLE, 'w') as f:
             f.write('1')
         with open(CASE_FAN_PWM, 'w') as f:
             f.write(str(max(0, min(255, pwm_val))))
+        return True
     except Exception as e:
         print(f"[WARN] Case fan failed: {e}")
-
+        return False
 
 def restore_case_fan():
+    """Возврат управления корпусным вентилятором в BIOS Q-Fan"""
     try:
-        # 5 = возврат управления в режим ASUS Q-Fan (Smart Fan IV)
-        with open(CASE_FAN_ENABLE, 'w') as f:
-            f.write('5')
-        print("[INFO] Case fan restored to BIOS Q-Fan (mode 5)")
+        if os.path.exists(CASE_FAN_ENABLE):
+            with open(CASE_FAN_ENABLE, 'w') as f:
+                f.write('5')
+            print("[INFO] Case fan restored to BIOS Q-Fan (mode 5)")
     except Exception as e:
         print(f"[WARN] Failed to restore case fan: {e}")
 
-
+# === ИНИЦИАЛИЗАЦИЯ ===
 nvmlInit()
 handle = nvmlDeviceGetHandleByIndex(0)
 num_fans = nvmlDeviceGetNumFans(handle)
@@ -95,16 +101,20 @@ def cleanup(signum=None, frame=None):
     for idx in range(num_fans):
         try:
             nvmlDeviceSetDefaultFanSpeed_v2(handle, idx)
-        except:
+        except Exception:
             pass
     restore_case_fan()
-    nvmlShutdown()
+    try:
+        nvmlShutdown()
+    except Exception:
+        pass
     sys.exit(0)
 
 
 signal.signal(signal.SIGTERM, cleanup)
 signal.signal(signal.SIGINT, cleanup)
 
+# Применение разгона
 gpc_min, gpc_max = nvmlDeviceGetGpcClkMinMaxVfOffset(handle)
 mem_min, mem_max = nvmlDeviceGetMemClkMinMaxVfOffset(handle)
 
@@ -113,23 +123,41 @@ nvmlDeviceSetMemClkVfOffset(handle, max(mem_min, min(mem_max, MEM_OFFSET_NVML)))
 print(f"[OK] OC: Core +{CORE_OFFSET_MHZ}MHz, Mem +{MEM_OFFSET_NVML}")
 print(f"[OK] GPU fans: {num_fans}, Case fan: {CASE_FAN_PWM}")
 
+# Принудительная инициализация корпусного вентилятора при старте
+init_temp = nvmlDeviceGetTemperature(handle, NVML_TEMPERATURE_GPU)
+init_case = calc_curve(init_temp, CASE_FAN_CURVE)
+set_case_fan(init_case)
+print(f"[INIT] Case fan set to {init_case}/255 at {init_temp}°C")
+
+# === ГЛАВНЫЙ ЦИКЛ ===
 last_gpu = -1
-last_case = -1
+last_case = init_case
 
 try:
     while True:
-        temp = nvmlDeviceGetTemperature(handle, NVML_TEMPERATURE_GPU)
+        # Безопасное чтение температуры с обработкой ошибок NVML
+        try:
+            temp = nvmlDeviceGetTemperature(handle, NVML_TEMPERATURE_GPU)
+        except Exception as e:
+            print(f"[WARN] NVML read failed: {e}, retrying in 3s")
+            time.sleep(3)
+            continue
 
+        # Управление GPU вентиляторами (гистерезис 2%)
         gpu_target = calc_curve(temp, GPU_FAN_CURVE)
         if abs(gpu_target - last_gpu) >= 2:
             for idx in range(num_fans):
-                nvmlDeviceSetFanSpeed_v2(handle, idx, gpu_target)
+                try:
+                    nvmlDeviceSetFanSpeed_v2(handle, idx, gpu_target)
+                except Exception as e:
+                    print(f"[WARN] GPU fan {idx} failed: {e}")
             last_gpu = gpu_target
 
+        # Управление корпусным вентилятором (гистерезис 5 PWM)
         case_target = calc_curve(temp, CASE_FAN_CURVE)
         if abs(case_target - last_case) >= 5:
-            set_case_fan(case_target)
-            last_case = case_target
+            if set_case_fan(case_target):
+                last_case = case_target
             print(f"[FAN] {temp}°C | GPU: {gpu_target}% | Case PWM: {case_target}/255")
 
         time.sleep(3)
